@@ -697,3 +697,95 @@ func TestInvalidKeys(t *testing.T) {
 		}
 	}
 }
+
+// verifyNoPanic calls key.Verify and converts a panic into an error, so a
+// regression is reported as a test failure instead of crashing the binary.
+func verifyNoPanic(key PublicKey, data []byte, sig *Signature) (panicked bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked, err = true, fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return false, key.Verify(data, sig)
+}
+
+// Ed25519 public keys with a wrong length must be rejected rather than
+// making ed25519.Verify panic (CVE-2020-9283).
+func TestInvalidEd25519PublicKeySize(t *testing.T) {
+	data := []byte("sign me")
+	edSig := &Signature{
+		Format: KeyAlgoED25519,
+		Blob:   make([]byte, ed25519.SignatureSize),
+	}
+
+	for _, size := range []int{0, 1, ed25519.PublicKeySize - 1, ed25519.PublicKeySize + 1, 2 * ed25519.PublicKeySize} {
+		keyBytes := make([]byte, size)
+
+		// Wire-format key, as received from a peer during public key
+		// authentication or as a server host key.
+		wire := Marshal(&struct {
+			Name     string
+			KeyBytes []byte
+		}{KeyAlgoED25519, keyBytes})
+		if _, err := ParsePublicKey(wire); err == nil {
+			t.Errorf("ParsePublicKey accepted an Ed25519 public key of size %d", size)
+		}
+
+		// Certificate whose subject key has a wrong length.
+		cert := &Certificate{
+			Nonce:        []byte{},
+			Key:          ed25519PublicKey(keyBytes),
+			CertType:     UserCert,
+			ValidBefore:  CertTimeInfinity,
+			Reserved:     []byte{},
+			SignatureKey: testPublicKeys["rsa"],
+		}
+		if err := cert.SignCert(rand.Reader, testSigners["rsa"]); err != nil {
+			t.Fatalf("SignCert: %v", err)
+		}
+		if _, err := ParsePublicKey(cert.Marshal()); err == nil {
+			t.Errorf("ParsePublicKey accepted a certificate with an Ed25519 key of size %d", size)
+		}
+
+		// Certificate whose signature key has a wrong length.
+		cert = &Certificate{
+			Nonce:        []byte{},
+			Key:          testPublicKeys["ed25519"],
+			CertType:     UserCert,
+			ValidBefore:  CertTimeInfinity,
+			Reserved:     []byte{},
+			SignatureKey: ed25519PublicKey(keyBytes),
+			Signature:    edSig,
+		}
+		if _, err := ParsePublicKey(cert.Marshal()); err == nil {
+			t.Errorf("ParsePublicKey accepted a certificate with an Ed25519 signature key of size %d", size)
+		}
+
+		if _, err := NewPublicKey(ed25519.PublicKey(keyBytes)); err == nil {
+			t.Errorf("NewPublicKey accepted an Ed25519 public key of size %d", size)
+		}
+
+		panicked, err := verifyNoPanic(ed25519PublicKey(keyBytes), data, edSig)
+		if panicked {
+			t.Errorf("Verify with an Ed25519 public key of size %d: %v", size, err)
+		} else if err == nil {
+			t.Errorf("Verify succeeded with an Ed25519 public key of size %d", size)
+		}
+	}
+
+	// A correctly sized key is still accepted.
+	pub := testPublicKeys["ed25519"]
+	if _, err := ParsePublicKey(pub.Marshal()); err != nil {
+		t.Errorf("ParsePublicKey rejected a valid Ed25519 public key: %v", err)
+	}
+	if _, err := NewPublicKey(rawKey(pub)); err != nil {
+		t.Errorf("NewPublicKey rejected a valid Ed25519 public key: %v", err)
+	}
+	sig, err := testSigners["ed25519"].Sign(rand.Reader, data)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	if err := pub.Verify(data, sig); err != nil {
+		t.Errorf("Verify failed for a valid Ed25519 signature: %v", err)
+	}
+}
